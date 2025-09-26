@@ -439,6 +439,17 @@ def chat_cmd(
     messages = make_messages_base()
     first_turn = True
 
+    # If we are in piped + --continue mode, stdin is a pipe and will be exhausted
+    # after read_stdin_text(). For subsequent interactive turns we must read from
+    # the controlling terminal instead of the (now closed) pipe. We attempt to
+    # open /dev/tty for this purpose. If unavailable, we will exit gracefully.
+    interactive_tty = None
+    if piped and continue_:
+        try:
+            interactive_tty = open("/dev/tty", "r", encoding="utf-8", errors="replace")  # type: ignore[assignment]
+        except Exception:
+            interactive_tty = None  # No TTY available (e.g. running inside non-interactive pipeline)
+
     # If piped + --continue: process initial large document as first user turn
     if piped and continue_:
         user_text = read_stdin_text()
@@ -469,9 +480,18 @@ def chat_cmd(
                 messages.append({"role": "assistant", "content": assistant_text})
                 first_turn = False
 
+    # If we expected to continue interactively but have no TTY, inform user & exit.
+    if piped and continue_ and interactive_tty is None and not sys.stdin.isatty():
+        console.print("[red]No interactive TTY available after consuming piped input; cannot continue chat. Remove --continue or run from a terminal.[/red]")
+        return
+
     while True:
         try:
-            user_text = console.input("[cyan]You:[/cyan] ")
+            if interactive_tty is not None:
+                # Rich Console.input supports a 'stream' argument; use the real terminal
+                user_text = console.input("[cyan]You:[/cyan] ", stream=interactive_tty)
+            else:
+                user_text = console.input("[cyan]You:[/cyan] ")
         except EOFError:
             break
         if user_text.strip() == "/exit":
