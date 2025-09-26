@@ -1,12 +1,14 @@
 """OpenAI-compatible CLI client for OpenAI-style Completions and Chat (vision) endpoints.
 
 Usage examples:
-- Piped, chat:
-  echo "Explain photosynthesis" | python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m llama3
+- Piped, single-shot chat:
+    echo "Explain photosynthesis" | python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m llama3
+- Piped, then continue interactively (document ingest + Q&A):
+    cat bigdoc.txt | python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m llama3 --continue
 - Interactive, chat with images:
-  python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m gpt-4o-mini --image ./diagram.png
+    python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m gpt-4o-mini --image ./diagram.png
 - Piped, completions streaming:
-  echo "Write a haiku about snow" | python src/llm_connector/llc.py completions -u http://localhost:11434/v1 -m gpt-3.5-turbo-instruct --stream
+    echo "Write a haiku about snow" | python src/llm_connector/llc.py completions -u http://localhost:11434/v1 -m gpt-3.5-turbo-instruct --stream
 """
 
 from typing import Iterator, Optional, List, Dict, Any
@@ -341,6 +343,7 @@ def chat_cmd(
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
     system: List[str] = typer.Option(None, "--system", "-s", help="System prompt (repeatable)"),
     image: List[Path] = typer.Option(None, "--image", "-i", help="Image path to include on first user message (repeatable)", exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True),
+    continue_: bool = typer.Option(False, "--continue", "-C", help="After reading piped stdin as first user message, continue in interactive chat loop"),
 ) -> None:
     base_v1 = ensure_base_v1(url)
     endpoint = f"{base_v1}/chat/completions"
@@ -369,7 +372,10 @@ def chat_cmd(
                 msgs.append({"role": "system", "content": s})
         return msgs
 
-    if is_piped_input():
+    piped = is_piped_input()
+
+    # Single-shot piped mode (default)
+    if piped and not continue_:
         user_text = read_stdin_text()
         messages = make_messages_base()
         user_content = _make_user_content(user_text, image_data_urls, include_images=True)
@@ -399,63 +405,95 @@ def chat_cmd(
             sys.stdout.write(text)
             sys.stdout.flush()
         raise typer.Exit(code=0)
-    else:
-        console = Console()
-        setup_readline()
-        messages = make_messages_base()
-        first_turn = True
-        while True:
-            try:
-                user_text = console.input("[cyan]You:[/cyan] ")
-            except EOFError:
-                break
-            if user_text.strip() == "/exit":
-                break
-            user_content = _make_user_content(user_text, image_data_urls, include_images=first_turn)
-            messages.append({"role": "user", "content": user_content})
-            payload = {"model": model, "messages": messages, "stream": stream}
-            try:
-                resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
-                resp.encoding = "utf-8"
-            except requests.RequestException as e:
-                console.print(f"[red]Request error: {e}[/red]")
-                # Remove last user message on failure
-                try:
-                    if messages and messages[-1].get("role") == "user":
-                        messages.pop()
-                except Exception:
-                    pass
-                continue
 
+    # Interactive loop (either pure interactive or piped + --continue)
+    console = Console()
+    setup_readline()
+    messages = make_messages_base()
+    first_turn = True
+
+    # If piped + --continue: process initial large document as first user turn
+    if piped and continue_:
+        user_text = read_stdin_text()
+        user_content = _make_user_content(user_text, image_data_urls, include_images=True)
+        messages.append({"role": "user", "content": user_content})
+        payload = {"model": model, "messages": messages, "stream": stream}
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
+            resp.encoding = "utf-8"
+        except requests.RequestException as e:
+            console.print(f"[red]Request error: {e}[/red]")
+        else:
             if resp.status_code >= 400:
                 console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
+            else:
+                if stream:
+                    tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
+                    assistant_text = print_stream(tokens, interactive=True, console=console)
+                else:
+                    try:
+                        data = resp.json()
+                    except Exception as e:  # pragma: no cover - unlikely interactive parse issue
+                        console.print(f"[red]Invalid JSON response: {e}[/red]")
+                        assistant_text = ""
+                    else:
+                        assistant_text = _nonstream_chat_text(data)
+                        console.print(assistant_text, style="green", markup=False)
+                messages.append({"role": "assistant", "content": assistant_text})
+                first_turn = False
+
+    while True:
+        try:
+            user_text = console.input("[cyan]You:[/cyan] ")
+        except EOFError:
+            break
+        if user_text.strip() == "/exit":
+            break
+        user_content = _make_user_content(user_text, image_data_urls, include_images=first_turn)
+        messages.append({"role": "user", "content": user_content})
+        payload = {"model": model, "messages": messages, "stream": stream}
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
+            resp.encoding = "utf-8"
+        except requests.RequestException as e:
+            console.print(f"[red]Request error: {e}[/red]")
+            # Remove last user message on failure
+            try:
+                if messages and messages[-1].get("role") == "user":
+                    messages.pop()
+            except Exception:
+                pass
+            continue
+
+        if resp.status_code >= 400:
+            console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
+            try:
+                if messages and messages[-1].get("role") == "user":
+                    messages.pop()
+            except Exception:
+                pass
+            continue
+
+        if stream:
+            tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
+            assistant_text = print_stream(tokens, interactive=True, console=console)
+        else:
+            try:
+                data = resp.json()
+            except Exception as e:
+                console.print(f"[red]Invalid JSON response: {e}[/red]")
                 try:
                     if messages and messages[-1].get("role") == "user":
                         messages.pop()
                 except Exception:
                     pass
                 continue
+            assistant_text = _nonstream_chat_text(data)
+            console.print(assistant_text, style="green", markup=False)
 
-            if stream:
-                tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
-                assistant_text = print_stream(tokens, interactive=True, console=console)
-            else:
-                try:
-                    data = resp.json()
-                except Exception as e:
-                    console.print(f"[red]Invalid JSON response: {e}[/red]")
-                    try:
-                        if messages and messages[-1].get("role") == "user":
-                            messages.pop()
-                    except Exception:
-                        pass
-                    continue
-                assistant_text = _nonstream_chat_text(data)
-                console.print(assistant_text, style="green", markup=False)
-
-            # Append assistant message to conversation
-            messages.append({"role": "assistant", "content": assistant_text})
-            first_turn = False
+        # Append assistant message to conversation
+        messages.append({"role": "assistant", "content": assistant_text})
+        first_turn = False
 
 
 def main() -> None:
