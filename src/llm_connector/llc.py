@@ -342,6 +342,17 @@ def chat_cmd(
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
     system: List[str] = typer.Option(None, "--system", "-s", help="System prompt (repeatable)"),
+    system_file: List[Path] = typer.Option(  # type: ignore
+        None,
+        "--system-file",
+        "-S",
+        help="Path to file whose full contents become a system prompt (repeatable)",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        resolve_path=True,
+    ),
     image: List[Path] = typer.Option(None, "--image", "-i", help="Image path to include on first user message (repeatable)", exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True),
     continue_: bool = typer.Option(False, "--continue", "-C", help="After reading piped stdin as first user message, continue in interactive chat loop"),
 ) -> None:
@@ -365,6 +376,22 @@ def chat_cmd(
 
     def make_messages_base() -> List[Dict[str, Any]]:
         msgs: List[Dict[str, Any]] = []
+        # First, add system messages from files (in order provided)
+        if system_file:
+            for f in system_file:
+                try:
+                    text = f.read_text(encoding="utf-8")
+                except Exception as e:
+                    # On piped single-shot mode we exit; otherwise show error and skip
+                    if is_piped_input() and not continue_:
+                        sys.stderr.write(f"System file error for {f}: {e}\n")
+                        raise typer.Exit(code=1)
+                    else:
+                        console = Console()
+                        console.print(f"[red]System file error for {f}: {e}[/red]")
+                        continue
+                msgs.append({"role": "system", "content": text})
+        # Then add inline --system arguments
         if system:
             for s in system:
                 if s is None:
