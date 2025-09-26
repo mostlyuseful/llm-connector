@@ -182,7 +182,7 @@ def print_stream(tokens_iter: Iterator[str], interactive: bool, console: Optiona
         acc.append(token)
         if interactive:
             assert console is not None
-            console.print(token, style="green", end="")
+            console.print(token, style="green", end="", markup=False)
             console.file.flush()
         else:
             sys.stdout.write(token)
@@ -451,7 +451,7 @@ def chat_cmd(
                         pass
                     continue
                 assistant_text = _nonstream_chat_text(data)
-                console.print(assistant_text, style="green")
+                console.print(assistant_text, style="green", markup=False)
 
             # Append assistant message to conversation
             messages.append({"role": "assistant", "content": assistant_text})
