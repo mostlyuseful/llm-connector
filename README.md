@@ -29,7 +29,9 @@ uv run llc models
 This opens a terminal picker with a single editable filter line. Results are
 shown as `owned_by:model_id`, but the final selection printed to stdout is the
 raw model id. Filtering is case-insensitive; use `*` as a wildcard when needed
-(for example `openai:*mini*`).
+(for example `openai:*mini*`). Matching is performed against the full
+`owned_by:model_id` display string, so a pattern like `gpt*` does not match
+`openai:gpt-4o-mini`, while `*:gpt*` does.
 
 Usage examples
 --------------

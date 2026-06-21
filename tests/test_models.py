@@ -15,6 +15,15 @@ class DummyResponse:
 
 
 class ModelHelpersTest(unittest.TestCase):
+    def test_filter_models_returns_all_models_for_empty_query(self):
+        models = [
+            {"id": "gpt-5.4", "owned_by": "openai"},
+            {"id": "gpt-5.5", "owned_by": "openai"},
+            {"id": "gpt-5.4", "owned_by": "nanogpt"},
+        ]
+        filtered = filter_models(models, "")
+        self.assertEqual(filtered, models)
+
     def test_model_display_name_uses_owner_prefix(self):
         model = {"id": "gpt-5.4", "owned_by": "openai"}
         self.assertEqual(model_display_name(model), "openai:gpt-5.4")
@@ -37,6 +46,8 @@ class ModelHelpersTest(unittest.TestCase):
         model = {"id": "gpt-4o-mini", "owned_by": "openai"}
         self.assertTrue(model_matches_query(model, "openai:*mini"))
         self.assertTrue(model_matches_query(model, "*:gpt-4o*"))
+        self.assertTrue(model_matches_query(model, "OPENAI:*MINI"))
+        self.assertFalse(model_matches_query(model, "gpt*"))
         self.assertFalse(model_matches_query(model, "anthropic:*"))
 
     def test_fetch_models_sorts_by_owner_then_model_id(self):
