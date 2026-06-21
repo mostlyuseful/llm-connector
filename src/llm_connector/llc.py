@@ -2,23 +2,23 @@
 
 Usage examples:
 - Piped, single-shot chat:
-    echo "Explain photosynthesis" | python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m llama3
+    echo "Explain photosynthesis" | uv run llc chat -u http://localhost:11434/v1 -m llama3
 - Piped, then continue interactively (document ingest + Q&A):
-    cat bigdoc.txt | python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m llama3 --continue
+    cat bigdoc.txt | uv run llc chat -u http://localhost:11434/v1 -m llama3 --continue
 - Interactive, chat with images:
-    python src/llm_connector/llc.py chat -u http://localhost:11434/v1 -m gpt-4o-mini --image ./diagram.png
+    uv run llc chat -u http://localhost:11434/v1 -m gpt-4o-mini --image ./diagram.png
 - Piped, completions streaming:
-    echo "Write a haiku about snow" | python src/llm_connector/llc.py completions -u http://localhost:11434/v1 -m gpt-3.5-turbo-instruct --stream
+    echo "Write a haiku about snow" | uv run llc completions -u http://localhost:11434/v1 -m gpt-3.5-turbo-instruct --stream
 """
 
-from typing import Iterator, Optional, List, Dict, Any
-import os
-import sys
-import json
+import atexit
 import base64
 import io
-import atexit
+import json
+import os
+import sys
 from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
 import requests
 import typer
@@ -33,6 +33,7 @@ except Exception:  # pragma: no cover
 APP = typer.Typer(add_completion=False, help="OpenAI-compatible CLI client with chat and completions.")
 TIMEOUT_SECONDS = 600
 HISTORY_FILE = os.path.expanduser("~/.llc_history")
+
 
 def force_utf8_stdio() -> None:
     try:
@@ -219,7 +220,11 @@ def chat_request(
     messages: List[Dict[str, Any]],
     stream: bool,
 ) -> requests.Response:
-    payload = {"model": None, "messages": messages, "stream": stream}  # model set by caller later
+    payload = {
+        "model": None,
+        "messages": messages,
+        "stream": stream,
+    }  # model set by caller later
     # The caller injects model into payload to avoid copying messages list here
     return requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
 
@@ -268,7 +273,12 @@ def _make_user_content(user_text: str, image_data_urls: List[str], include_image
 
 @APP.command("completions")
 def completions_cmd(
-    url: str = typer.Option(default_base_url(), "--url", "-u", help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)"),
+    url: str = typer.Option(
+        default_base_url(),
+        "--url",
+        "-u",
+        help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
+    ),
     token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
@@ -337,7 +347,12 @@ def completions_cmd(
 
 @APP.command("chat")
 def chat_cmd(
-    url: str = typer.Option(default_base_url(), "--url", "-u", help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)"),
+    url: str = typer.Option(
+        default_base_url(),
+        "--url",
+        "-u",
+        help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
+    ),
     token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
@@ -353,8 +368,23 @@ def chat_cmd(
         readable=True,
         resolve_path=True,
     ),
-    image: List[Path] = typer.Option(None, "--image", "-i", help="Image path to include on first user message (repeatable)", exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True),
-    continue_: bool = typer.Option(False, "--continue", "-C", help="After reading piped stdin as first user message, continue in interactive chat loop"),
+    image: List[Path] = typer.Option(
+        None,
+        "--image",
+        "-i",
+        help="Image path to include on first user message (repeatable)",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        resolve_path=True,
+    ),
+    continue_: bool = typer.Option(
+        False,
+        "--continue",
+        "-C",
+        help="After reading piped stdin as first user message, continue in interactive chat loop",
+    ),
 ) -> None:
     base_v1 = ensure_base_v1(url)
     endpoint = f"{base_v1}/chat/completions"
@@ -409,7 +439,13 @@ def chat_cmd(
         messages.append({"role": "user", "content": user_content})
         payload = {"model": model, "messages": messages, "stream": stream}
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
+            resp = requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=TIMEOUT_SECONDS,
+                stream=stream,
+            )
             resp.encoding = "utf-8"
         except requests.RequestException as e:
             sys.stderr.write(f"Request error: {e}\n")
@@ -457,7 +493,13 @@ def chat_cmd(
         messages.append({"role": "user", "content": user_content})
         payload = {"model": model, "messages": messages, "stream": stream}
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
+            resp = requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=TIMEOUT_SECONDS,
+                stream=stream,
+            )
             resp.encoding = "utf-8"
         except requests.RequestException as e:
             console.print(f"[red]Request error: {e}[/red]")
@@ -482,7 +524,9 @@ def chat_cmd(
 
     # If we expected to continue interactively but have no TTY, inform user & exit.
     if piped and continue_ and interactive_tty is None and not sys.stdin.isatty():
-        console.print("[red]No interactive TTY available after consuming piped input; cannot continue chat. Remove --continue or run from a terminal.[/red]")
+        console.print(
+            "[red]No interactive TTY available after consuming piped input; cannot continue chat. Remove --continue or run from a terminal.[/red]"
+        )
         return
 
     while True:
@@ -500,7 +544,13 @@ def chat_cmd(
         messages.append({"role": "user", "content": user_content})
         payload = {"model": model, "messages": messages, "stream": stream}
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
+            resp = requests.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=TIMEOUT_SECONDS,
+                stream=stream,
+            )
             resp.encoding = "utf-8"
         except requests.RequestException as e:
             console.print(f"[red]Request error: {e}[/red]")
