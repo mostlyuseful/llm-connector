@@ -1,0 +1,74 @@
+llm-connector CLI
+=================
+
+Simple OpenAI-compatible CLI for chat, vision, and completions endpoints.
+Supports piping a large document as the first user turn via `--continue`, then
+continuing interactively.
+
+Setup
+-----
+
+Install dependencies with `uv`:
+
+```bash
+uv sync
+```
+
+Run the CLI directly from the project:
+
+```bash
+uv run llc --help
+```
+
+Usage examples
+--------------
+
+Single-shot chat from stdin:
+
+```bash
+echo "Explain photosynthesis" | uv run llc chat -m llama3 -u http://localhost:11434/v1
+```
+
+Ingest a long document, then keep chatting:
+
+```bash
+cat bigdoc.txt | uv run llc chat -m llama3 --continue
+```
+
+Interactive chat with image(s) on the first turn:
+
+```bash
+uv run llc chat -m gpt-4o-mini --image diagram.png
+```
+
+Completions streaming:
+
+```bash
+echo "Write a haiku about snow" | uv run llc completions -m gpt-3.5-turbo-instruct --stream
+```
+
+File-based system prompt plus inline addition:
+
+```bash
+uv run llc chat -m llama3 -S system_base.txt -s "You are concise." --stream
+```
+
+Key flags
+---------
+
+- `--continue` / `-C`: when stdin is piped, treat that text as the first user
+  message, send it, print the reply, then continue in the interactive REPL.
+- `--stream`: enable server-sent events incremental streaming output.
+- `--system`: provide one or more system messages.
+- `--system-file` / `-S`: provide one or more files whose entire contents are
+  sent as separate system messages.
+- `--image`: provide one or more image files added to the first user turn.
+
+Exit the interactive loop with `/exit` or Ctrl-D.
+
+Environment variables
+---------------------
+
+- `OPENAI_API_BASE` overrides the base URL. Default:
+  `http://localhost:11434/v1`
+- `OPENAI_API_KEY` sets the bearer token.
