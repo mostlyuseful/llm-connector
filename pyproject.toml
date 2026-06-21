@@ -15,8 +15,18 @@ dependencies = [
 ]
 
 [project.scripts]
-llm-connector = "llm_connector:main"
+llc = "llm_connector.llc:main"
 
 [build-system]
 requires = ["uv_build>=0.8.13,<0.9.0"]
 build-backend = "uv_build"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 50
