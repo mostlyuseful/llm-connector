@@ -227,7 +227,7 @@ def interactive_select_model(models: List[Dict[str, Any]]) -> Optional[Dict[str,
 
         visible, start = visible_model_window(models, query, index)
         if not visible:
-            lines.append(("class:empty", "  No matches"))
+            lines.append(("class:empty", "  No matches — clear the filter or try * as a wildcard"))
             return lines
 
         if start > 0:
@@ -532,7 +532,13 @@ def _open_interactive_input() -> Optional[io.TextIOBase]:
     return None
 
 
-@APP.command("models")
+@APP.command(
+    "models",
+    help=(
+        "Interactive model picker for /v1/models; filter on owned_by:model_id "
+        "with optional * wildcard matching. Prints the raw model id on selection."
+    ),
+)
 def models_cmd(
     url: str = typer.Option(
         default_base_url(),
@@ -540,7 +546,14 @@ def models_cmd(
         "-u",
         help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
     ),
-    token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
+    token: Optional[str] = typer.Option(
+        None,
+        "--token",
+        "-t",
+        envvar="OPENAI_API_KEY",
+        show_default=False,
+        help="API token (defaults to OPENAI_API_KEY if set)",
+    ),
 ) -> None:
     base_v1 = ensure_base_v1(url)
     headers = build_headers(token)
@@ -582,7 +595,14 @@ def completions_cmd(
         "-u",
         help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
     ),
-    token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
+    token: Optional[str] = typer.Option(
+        None,
+        "--token",
+        "-t",
+        envvar="OPENAI_API_KEY",
+        show_default=False,
+        help="API token (defaults to OPENAI_API_KEY if set)",
+    ),
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
 ) -> None:
@@ -656,7 +676,14 @@ def chat_cmd(
         "-u",
         help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
     ),
-    token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
+    token: Optional[str] = typer.Option(
+        None,
+        "--token",
+        "-t",
+        envvar="OPENAI_API_KEY",
+        show_default=False,
+        help="API token (defaults to OPENAI_API_KEY if set)",
+    ),
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
     system: List[str] = typer.Option(None, "--system", "-s", help="System prompt (repeatable)"),
