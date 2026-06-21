@@ -13,6 +13,7 @@ Usage examples:
 
 import atexit
 import base64
+import fnmatch
 import io
 import json
 import os
@@ -24,6 +25,21 @@ import requests
 import typer
 from PIL import Image
 from rich.console import Console
+
+try:
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.styles import Style
+except Exception:  # pragma: no cover
+    Application = None  # type: ignore[assignment]
+    KeyBindings = None  # type: ignore[assignment]
+    Layout = None  # type: ignore[assignment]
+    Window = None  # type: ignore[assignment]
+    FormattedTextControl = None  # type: ignore[assignment]
+    Style = None  # type: ignore[assignment]
 
 try:
     import readline  # type: ignore
@@ -109,6 +125,172 @@ def encode_image_to_data_url(path: Path) -> str:
         im.save(buf, format="PNG")
         encoded = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def _model_owner(model: Dict[str, Any]) -> str:
+    owner = model.get("owned_by")
+    if isinstance(owner, str) and owner.strip():
+        return owner.strip()
+    return "unknown"
+
+
+def _model_id(model: Dict[str, Any]) -> str:
+    model_id = model.get("id")
+    if isinstance(model_id, str):
+        return model_id
+    return ""
+
+
+def model_display_name(model: Dict[str, Any]) -> str:
+    return f"{_model_owner(model)}:{_model_id(model)}"
+
+
+def sort_models(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(models, key=lambda model: (_model_owner(model).lower(), _model_id(model).lower()))
+
+
+def model_matches_query(model: Dict[str, Any], query: str) -> bool:
+    if not query:
+        return True
+    display_name = model_display_name(model).lower()
+    needle = query.lower()
+    if "*" in needle:
+        return fnmatch.fnmatchcase(display_name, needle)
+    return needle in display_name
+
+
+def filter_models(models: List[Dict[str, Any]], query: str) -> List[Dict[str, Any]]:
+    return [model for model in models if model_matches_query(model, query)]
+
+
+def fetch_models(base_v1: str, headers: Dict[str, str]) -> List[Dict[str, Any]]:
+    resp = requests.get(f"{base_v1}/models", headers=headers, timeout=TIMEOUT_SECONDS)
+    resp.encoding = "utf-8"
+    if resp.status_code >= 400:
+        raise requests.HTTPError(f"HTTP {resp.status_code}: {resp.text}", response=resp)
+
+    try:
+        payload = resp.json()
+    except Exception as e:
+        raise ValueError(f"Invalid JSON response: {e}") from e
+
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise ValueError("Invalid models response: expected a 'data' list")
+
+    models = [model for model in data if isinstance(model, dict) and _model_id(model)]
+    return sort_models(models)
+
+
+def interactive_select_model(models: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise RuntimeError("Interactive model picker requires a TTY")
+    if Application is None or KeyBindings is None or Layout is None or Window is None or FormattedTextControl is None or Style is None:
+        raise RuntimeError("Interactive model picker requires prompt_toolkit")
+
+    query = ""
+    index = 0
+
+    def current_models() -> List[Dict[str, Any]]:
+        return filter_models(models, query)
+
+    def render_picker() -> List[tuple[str, str]]:
+        nonlocal index
+        filtered = current_models()
+        if filtered:
+            index = max(0, min(index, len(filtered) - 1))
+        else:
+            index = 0
+
+        lines: List[tuple[str, str]] = [
+            ("class:title", "Pick a model (type to filter, use * as a wildcard, ↑/↓ to move, Enter to select, Esc to cancel)"),
+            ("", "\n"),
+            ("class:label", "Filter: "),
+            ("class:input", query or ""),
+            ("", "\n"),
+            ("class:hint", f"Matches: {len(filtered)}"),
+            ("", "\n\n"),
+        ]
+
+        visible = filtered[:10]
+        if not visible:
+            lines.append(("class:empty", "  No matches"))
+            return lines
+
+        for i, model in enumerate(visible):
+            selected = i == index
+            prefix = "> " if selected else "  "
+            style = "class:selected" if selected else ""
+            lines.append((style, f"{prefix}{model_display_name(model)}"))
+            lines.append(("", "\n"))
+
+        hidden_count = len(filtered) - len(visible)
+        if hidden_count > 0:
+            lines.append(("class:hint", f"… and {hidden_count} more"))
+        return lines
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    def move_up(event: Any) -> None:
+        nonlocal index
+        if current_models():
+            index = max(0, index - 1)
+            event.app.invalidate()
+
+    @kb.add("down")
+    def move_down(event: Any) -> None:
+        nonlocal index
+        filtered = current_models()
+        if filtered:
+            index = min(len(filtered) - 1, index + 1)
+            event.app.invalidate()
+
+    @kb.add("enter")
+    def accept(event: Any) -> None:
+        filtered = current_models()
+        event.app.exit(result=filtered[index] if filtered else None)
+
+    @kb.add("escape")
+    @kb.add("c-c")
+    def cancel(event: Any) -> None:
+        event.app.exit(result=None)
+
+    @kb.add("backspace")
+    def delete_char(event: Any) -> None:
+        nonlocal query, index
+        if query:
+            query = query[:-1]
+            index = 0
+            event.app.invalidate()
+
+    @kb.add("<any>")
+    def insert_char(event: Any) -> None:
+        nonlocal query, index
+        text = event.data or ""
+        if text.isprintable() and text not in {"\t", "\x0b", "\x0c"}:
+            query += text
+            index = 0
+            event.app.invalidate()
+
+    control = FormattedTextControl(render_picker, focusable=False, show_cursor=False)
+    app = Application(
+        layout=Layout(Window(content=control, always_hide_cursor=True)),
+        key_bindings=kb,
+        full_screen=False,
+        mouse_support=False,
+        style=Style.from_dict(
+            {
+                "title": "bold",
+                "label": "bold",
+                "input": "ansicyan",
+                "selected": "reverse",
+                "hint": "italic",
+                "empty": "ansired",
+            }
+        ),
+    )
+    return app.run()
 
 
 def stream_sse_lines(resp: requests.Response) -> Iterator[Dict[str, Any]]:
@@ -269,6 +451,48 @@ def _make_user_content(user_text: str, image_data_urls: List[str], include_image
         for url in image_data_urls:
             parts.append({"type": "image_url", "image_url": {"url": url}})
     return parts
+
+
+@APP.command("models")
+def models_cmd(
+    url: str = typer.Option(
+        default_base_url(),
+        "--url",
+        "-u",
+        help="Base URL (default env OPENAI_API_BASE or http://localhost:11434/v1)",
+    ),
+    token: Optional[str] = typer.Option(default_token(), "--token", "-t", help="API token (default env OPENAI_API_KEY)"),
+) -> None:
+    base_v1 = ensure_base_v1(url)
+    headers = build_headers(token)
+
+    try:
+        models = fetch_models(base_v1, headers)
+    except requests.RequestException as e:
+        sys.stderr.write(f"Model discovery failed: {e}\n")
+        raise typer.Exit(code=1)
+    except ValueError as e:
+        sys.stderr.write(f"Model discovery failed: {e}\n")
+        raise typer.Exit(code=1)
+
+    if not models:
+        sys.stderr.write("Model discovery failed: no models returned by /v1/models\n")
+        raise typer.Exit(code=1)
+
+    try:
+        selected = interactive_select_model(models)
+    except RuntimeError as e:
+        sys.stderr.write(f"Model picker unavailable: {e}\n")
+        raise typer.Exit(code=1)
+    except OSError as e:
+        sys.stderr.write(f"Model picker unavailable: {e}\n")
+        raise typer.Exit(code=1)
+
+    if selected is None:
+        raise typer.Exit(code=1)
+
+    sys.stdout.write(f"{_model_id(selected)}\n")
+    sys.stdout.flush()
 
 
 @APP.command("completions")

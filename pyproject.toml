@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "pillow>=11.3.0,<12",
+    "prompt-toolkit>=3.0.51,<4",
     "requests>=2.32.5,<3",
     "rich>=14.1.0,<15",
     "typer>=0.17.4,<1",

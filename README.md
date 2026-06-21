@@ -20,13 +20,24 @@ Run the CLI directly from the project:
 uv run llc --help
 ```
 
+Discover models interactively from the configured `/v1/models` endpoint:
+
+```bash
+uv run llc models
+```
+
+This opens a terminal picker with a single editable filter line. Results are
+shown as `owned_by:model_id`, but the final selection printed to stdout is the
+raw model id. Filtering is case-insensitive; use `*` as a wildcard when needed
+(for example `openai:*mini*`).
+
 Usage examples
 --------------
 
 Single-shot chat from stdin:
 
 ```bash
-echo "Explain photosynthesis" | uv run llc chat -m llama3 -u http://localhost:11434/v1
+echo "Explain photosynthesis" | uv run llc chat -m "$(uv run llc models)" -u http://localhost:11434/v1
 ```
 
 Ingest a long document, then keep chatting:
