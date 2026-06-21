@@ -1,6 +1,14 @@
 import unittest
 
-from llm_connector.llc import fetch_models, filter_models, model_display_name, model_matches_query
+from llm_connector.llc import (
+    _run_chat_exchange,
+    chat_request,
+    fetch_models,
+    filter_models,
+    model_display_name,
+    model_matches_query,
+    visible_model_window,
+)
 
 
 class DummyResponse:
@@ -12,6 +20,14 @@ class DummyResponse:
 
     def json(self):
         return self._payload
+
+
+class DummyConsole:
+    def __init__(self):
+        self.calls = []
+
+    def print(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
 
 
 class ModelHelpersTest(unittest.TestCase):
@@ -49,6 +65,70 @@ class ModelHelpersTest(unittest.TestCase):
         self.assertTrue(model_matches_query(model, "OPENAI:*MINI"))
         self.assertFalse(model_matches_query(model, "gpt*"))
         self.assertFalse(model_matches_query(model, "anthropic:*"))
+
+    def test_visible_model_window_keeps_selected_item_in_view(self):
+        models = [{"id": f"model-{i:02d}", "owned_by": "openai"} for i in range(20)]
+        visible, start = visible_model_window(models, "", index=12, max_items=10)
+        self.assertEqual(start, 7)
+        self.assertEqual(len(visible), 10)
+        self.assertEqual(model_display_name(visible[12 - start]), "openai:model-12")
+
+    def test_visible_model_window_handles_no_matches(self):
+        models = [{"id": "gpt-4o-mini", "owned_by": "openai"}]
+        visible, start = visible_model_window(models, "anthropic", index=0, max_items=10)
+        self.assertEqual(visible, [])
+        self.assertEqual(start, 0)
+
+    def test_chat_request_includes_model_in_payload(self):
+        import llm_connector.llc as llc
+
+        original_post = llc.requests.post
+
+        def fake_post(endpoint, headers, json, timeout, stream):
+            self.assertEqual(json["model"], "gpt-4o-mini")
+            self.assertEqual(json["messages"], [{"role": "user", "content": "hello"}])
+            self.assertFalse(stream)
+            return DummyResponse({"choices": [{"message": {"content": "ok"}}]})
+
+        llc.requests.post = fake_post
+        try:
+            resp = chat_request(
+                "http://example.test/v1/chat/completions",
+                {"Authorization": "Bearer x"},
+                "gpt-4o-mini",
+                [{"role": "user", "content": "hello"}],
+                False,
+            )
+        finally:
+            llc.requests.post = original_post
+
+        self.assertEqual(resp.json()["choices"][0]["message"]["content"], "ok")
+
+    def test_run_chat_exchange_nonstream_interactive_prints_response(self):
+        import llm_connector.llc as llc
+
+        original_post = llc.requests.post
+
+        def fake_post(endpoint, headers, json, timeout, stream):
+            return DummyResponse({"choices": [{"message": {"content": "hello back"}}]})
+
+        llc.requests.post = fake_post
+        console = DummyConsole()
+        try:
+            text = _run_chat_exchange(
+                "http://example.test/v1/chat/completions",
+                {"Authorization": "Bearer x"},
+                "gpt-4o-mini",
+                [{"role": "user", "content": "hello"}],
+                False,
+                interactive=True,
+                console=console,
+            )
+        finally:
+            llc.requests.post = original_post
+
+        self.assertEqual(text, "hello back")
+        self.assertEqual(console.calls[0][0][0], "hello back")
 
     def test_fetch_models_sorts_by_owner_then_model_id(self):
         import llm_connector.llc as llc

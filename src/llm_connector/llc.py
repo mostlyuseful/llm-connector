@@ -163,6 +163,19 @@ def filter_models(models: List[Dict[str, Any]], query: str) -> List[Dict[str, An
     return [model for model in models if model_matches_query(model, query)]
 
 
+def visible_model_window(models: List[Dict[str, Any]], query: str, index: int, max_items: int = 10) -> tuple[List[Dict[str, Any]], int]:
+    filtered = filter_models(models, query)
+    if not filtered:
+        return [], 0
+
+    index = max(0, min(index, len(filtered) - 1))
+    max_items = max(1, max_items)
+    start = max(0, index - (max_items // 2))
+    end = min(len(filtered), start + max_items)
+    start = max(0, end - max_items)
+    return filtered[start:end], start
+
+
 def fetch_models(base_v1: str, headers: Dict[str, str]) -> List[Dict[str, Any]]:
     resp = requests.get(f"{base_v1}/models", headers=headers, timeout=TIMEOUT_SECONDS)
     resp.encoding = "utf-8"
@@ -212,19 +225,23 @@ def interactive_select_model(models: List[Dict[str, Any]]) -> Optional[Dict[str,
             ("", "\n\n"),
         ]
 
-        visible = filtered[:10]
+        visible, start = visible_model_window(models, query, index)
         if not visible:
             lines.append(("class:empty", "  No matches"))
             return lines
 
-        for i, model in enumerate(visible):
-            selected = i == index
+        if start > 0:
+            lines.append(("class:hint", f"… {start} earlier matches"))
+            lines.append(("", "\n"))
+
+        for offset, model in enumerate(visible, start=start):
+            selected = offset == index
             prefix = "> " if selected else "  "
             style = "class:selected" if selected else ""
             lines.append((style, f"{prefix}{model_display_name(model)}"))
             lines.append(("", "\n"))
 
-        hidden_count = len(filtered) - len(visible)
+        hidden_count = len(filtered) - (start + len(visible))
         if hidden_count > 0:
             lines.append(("class:hint", f"… and {hidden_count} more"))
         return lines
@@ -399,15 +416,11 @@ def save_history() -> None:
 def chat_request(
     endpoint: str,
     headers: Dict[str, str],
+    model: str,
     messages: List[Dict[str, Any]],
     stream: bool,
 ) -> requests.Response:
-    payload = {
-        "model": None,
-        "messages": messages,
-        "stream": stream,
-    }  # model set by caller later
-    # The caller injects model into payload to avoid copying messages list here
+    payload = {"model": model, "messages": messages, "stream": stream}
     return requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
 
 
@@ -453,6 +466,72 @@ def _make_user_content(user_text: str, image_data_urls: List[str], include_image
     return parts
 
 
+def _rollback_last_user_message(messages: List[Dict[str, Any]]) -> None:
+    try:
+        if messages and messages[-1].get("role") == "user":
+            messages.pop()
+    except Exception:
+        pass
+
+
+def _run_chat_exchange(
+    endpoint: str,
+    headers: Dict[str, str],
+    model: str,
+    messages: List[Dict[str, Any]],
+    stream: bool,
+    interactive: bool,
+    console: Optional[Console] = None,
+) -> str:
+    try:
+        resp = chat_request(endpoint, headers, model, messages, stream)
+        resp.encoding = "utf-8"
+    except requests.RequestException as e:
+        raise RuntimeError(f"Request error: {e}") from e
+
+    if resp.status_code >= 400:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+
+    if stream:
+        tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
+        return print_stream(tokens, interactive=interactive, console=console)
+
+    try:
+        data = resp.json()
+    except Exception as e:
+        raise ValueError(f"Invalid JSON response: {e}") from e
+
+    text = _nonstream_chat_text(data)
+    if interactive:
+        if console is None:
+            console = Console()
+        console.print(text, style="green", markup=False)
+    else:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    return text
+
+
+def _open_interactive_input() -> Optional[io.TextIOBase]:
+    candidates: List[str] = []
+    try:
+        candidates.append(os.ctermid())
+    except Exception:
+        pass
+    candidates.append("/dev/tty")
+
+    seen: set[str] = set()
+    for path in candidates:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            return open(path, "r", encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+    return None
+
+
 @APP.command("models")
 def models_cmd(
     url: str = typer.Option(
@@ -489,7 +568,7 @@ def models_cmd(
         raise typer.Exit(code=1)
 
     if selected is None:
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=130)
 
     sys.stdout.write(f"{_model_id(selected)}\n")
     sys.stdout.flush()
@@ -661,36 +740,11 @@ def chat_cmd(
         messages = make_messages_base()
         user_content = _make_user_content(user_text, image_data_urls, include_images=True)
         messages.append({"role": "user", "content": user_content})
-        payload = {"model": model, "messages": messages, "stream": stream}
         try:
-            resp = requests.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=TIMEOUT_SECONDS,
-                stream=stream,
-            )
-            resp.encoding = "utf-8"
-        except requests.RequestException as e:
-            sys.stderr.write(f"Request error: {e}\n")
+            _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=False)
+        except (RuntimeError, ValueError) as e:
+            sys.stderr.write(f"{e}\n")
             raise typer.Exit(code=1)
-
-        if resp.status_code >= 400:
-            sys.stderr.write(f"HTTP {resp.status_code}: {resp.text}\n")
-            raise typer.Exit(code=1)
-
-        if stream:
-            tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
-            print_stream(tokens, interactive=False)
-        else:
-            try:
-                data = resp.json()
-            except Exception as e:
-                sys.stderr.write(f"Invalid JSON response: {e}\n")
-                raise typer.Exit(code=1)
-            text = _nonstream_chat_text(data)
-            sys.stdout.write(text)
-            sys.stdout.flush()
         raise typer.Exit(code=0)
 
     # Interactive loop (either pure interactive or piped + --continue)
@@ -698,123 +752,58 @@ def chat_cmd(
     setup_readline()
     messages = make_messages_base()
     first_turn = True
-
-    # If we are in piped + --continue mode, stdin is a pipe and will be exhausted
-    # after read_stdin_text(). For subsequent interactive turns we must read from
-    # the controlling terminal instead of the (now closed) pipe. We attempt to
-    # open /dev/tty for this purpose. If unavailable, we will exit gracefully.
-    interactive_tty = None
-    if piped and continue_:
-        try:
-            interactive_tty = open("/dev/tty", "r", encoding="utf-8", errors="replace")  # type: ignore[assignment]
-        except Exception:
-            interactive_tty = None  # No TTY available (e.g. running inside non-interactive pipeline)
+    interactive_tty = _open_interactive_input() if piped and continue_ else None
 
     # If piped + --continue: process initial large document as first user turn
     if piped and continue_:
         user_text = read_stdin_text()
         user_content = _make_user_content(user_text, image_data_urls, include_images=True)
         messages.append({"role": "user", "content": user_content})
-        payload = {"model": model, "messages": messages, "stream": stream}
         try:
-            resp = requests.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=TIMEOUT_SECONDS,
-                stream=stream,
-            )
-            resp.encoding = "utf-8"
-        except requests.RequestException as e:
-            console.print(f"[red]Request error: {e}[/red]")
+            assistant_text = _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=True, console=console)
+        except (RuntimeError, ValueError) as e:
+            console.print(f"[red]{e}[/red]")
+            _rollback_last_user_message(messages)
         else:
-            if resp.status_code >= 400:
-                console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
-            else:
-                if stream:
-                    tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
-                    assistant_text = print_stream(tokens, interactive=True, console=console)
-                else:
-                    try:
-                        data = resp.json()
-                    except Exception as e:  # pragma: no cover - unlikely interactive parse issue
-                        console.print(f"[red]Invalid JSON response: {e}[/red]")
-                        assistant_text = ""
-                    else:
-                        assistant_text = _nonstream_chat_text(data)
-                        console.print(assistant_text, style="green", markup=False)
-                messages.append({"role": "assistant", "content": assistant_text})
-                first_turn = False
+            messages.append({"role": "assistant", "content": assistant_text})
+            first_turn = False
 
     # If we expected to continue interactively but have no TTY, inform user & exit.
     if piped and continue_ and interactive_tty is None and not sys.stdin.isatty():
         console.print(
-            "[red]No interactive TTY available after consuming piped input; cannot continue chat. Remove --continue or run from a terminal.[/red]"
+            "[red]No controlling terminal is available after consuming piped input; "
+            "cannot continue chat. Remove --continue or run from an interactive terminal.[/red]"
         )
         return
 
-    while True:
-        try:
-            if interactive_tty is not None:
-                # Rich Console.input supports a 'stream' argument; use the real terminal
-                user_text = console.input("[cyan]You:[/cyan] ", stream=interactive_tty)
-            else:
-                user_text = console.input("[cyan]You:[/cyan] ")
-        except EOFError:
-            break
-        if user_text.strip() == "/exit":
-            break
-        user_content = _make_user_content(user_text, image_data_urls, include_images=first_turn)
-        messages.append({"role": "user", "content": user_content})
-        payload = {"model": model, "messages": messages, "stream": stream}
-        try:
-            resp = requests.post(
-                endpoint,
-                headers=headers,
-                json=payload,
-                timeout=TIMEOUT_SECONDS,
-                stream=stream,
-            )
-            resp.encoding = "utf-8"
-        except requests.RequestException as e:
-            console.print(f"[red]Request error: {e}[/red]")
-            # Remove last user message on failure
+    try:
+        while True:
             try:
-                if messages and messages[-1].get("role") == "user":
-                    messages.pop()
-            except Exception:
-                pass
-            continue
-
-        if resp.status_code >= 400:
-            console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
+                if interactive_tty is not None:
+                    user_text = console.input("[cyan]You:[/cyan] ", stream=interactive_tty)
+                else:
+                    user_text = console.input("[cyan]You:[/cyan] ")
+            except EOFError:
+                break
+            if user_text.strip() == "/exit":
+                break
+            user_content = _make_user_content(user_text, image_data_urls, include_images=first_turn)
+            messages.append({"role": "user", "content": user_content})
             try:
-                if messages and messages[-1].get("role") == "user":
-                    messages.pop()
-            except Exception:
-                pass
-            continue
-
-        if stream:
-            tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
-            assistant_text = print_stream(tokens, interactive=True, console=console)
-        else:
-            try:
-                data = resp.json()
-            except Exception as e:
-                console.print(f"[red]Invalid JSON response: {e}[/red]")
-                try:
-                    if messages and messages[-1].get("role") == "user":
-                        messages.pop()
-                except Exception:
-                    pass
+                assistant_text = _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=True, console=console)
+            except (RuntimeError, ValueError) as e:
+                console.print(f"[red]{e}[/red]")
+                _rollback_last_user_message(messages)
                 continue
-            assistant_text = _nonstream_chat_text(data)
-            console.print(assistant_text, style="green", markup=False)
 
-        # Append assistant message to conversation
-        messages.append({"role": "assistant", "content": assistant_text})
-        first_turn = False
+            messages.append({"role": "assistant", "content": assistant_text})
+            first_turn = False
+    finally:
+        if interactive_tty is not None:
+            try:
+                interactive_tty.close()
+            except Exception:
+                pass
 
 
 def main() -> None:

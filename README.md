@@ -31,7 +31,8 @@ shown as `owned_by:model_id`, but the final selection printed to stdout is the
 raw model id. Filtering is case-insensitive; use `*` as a wildcard when needed
 (for example `openai:*mini*`). Matching is performed against the full
 `owned_by:model_id` display string, so a pattern like `gpt*` does not match
-`openai:gpt-4o-mini`, while `*:gpt*` does.
+`openai:gpt-4o-mini`, while `*:gpt*` does. Press Esc to cancel model selection;
+that exits without selecting a model.
 
 Usage examples
 --------------
