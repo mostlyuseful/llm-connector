@@ -18,6 +18,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -187,6 +188,8 @@ def fetch_models(base_v1: str, headers: Dict[str, str]) -> List[Dict[str, Any]]:
     except Exception as e:
         raise ValueError(f"Invalid JSON response: {e}") from e
 
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid models response: expected an object with a 'data' list")
     data = payload.get("data")
     if not isinstance(data, list):
         raise ValueError("Invalid models response: expected a 'data' list")
@@ -311,25 +314,37 @@ def interactive_select_model(models: List[Dict[str, Any]]) -> Optional[Dict[str,
 
 
 def stream_sse_lines(resp: requests.Response) -> Iterator[Dict[str, Any]]:
-    """Yield JSON objects from an SSE stream, stopping on [DONE]."""
-    for raw in resp.iter_lines(decode_unicode=True):
-        if not raw:
-            continue
-        line = raw.strip()
-        if not line or line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            payload = line[len("data:") :].strip()
-        else:
-            # Ignore non-SSE lines
-            continue
-        if payload == "[DONE]":
-            break
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        yield obj
+    """Decode SSE events and require an explicit end-of-stream marker."""
+    data: List[str] = []
+    try:
+        for raw in resp.iter_lines(decode_unicode=True):
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if not raw:
+                if not data:
+                    continue
+                payload = "\n".join(data)
+                data.clear()
+                if payload.strip() == "[DONE]":
+                    return
+                try:
+                    obj = json.loads(payload)
+                except (ValueError, TypeError) as e:
+                    raise ValueError(f"Invalid SSE JSON: {e}") from e
+                if not isinstance(obj, dict):
+                    raise ValueError("Invalid SSE chunk: expected an object")
+                if obj.get("error"):
+                    raise ValueError(f"SSE error: {obj['error']}")
+                yield obj
+            elif not raw.startswith(":"):
+                field, _, value = raw.partition(":")
+                if field == "data":
+                    data.append(value[1:] if value.startswith(" ") else value)
+    except requests.RequestException as e:
+        raise RuntimeError(f"Request error: {e}") from e
+    except UnicodeDecodeError as e:
+        raise ValueError(f"Invalid SSE encoding: {e}") from e
+    raise ValueError("Incomplete SSE stream: missing [DONE]")
 
 
 def _text_from_content_parts(parts: Any) -> str:
@@ -364,8 +379,10 @@ def chat_stream_text(chunks: Iterator[Dict[str, Any]]) -> Iterator[str]:
     reasoning_open = False
     try:
         for obj in chunks:
-            choices = obj.get("choices") or []
-            delta = choices[0].get("delta") or {} if choices else {}
+            choices = obj.get("choices") if isinstance(obj, dict) else None
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            delta = delta if isinstance(delta, dict) else {}
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
                 if not reasoning_open:
@@ -425,8 +442,16 @@ def setup_readline() -> None:
     if readline is None:
         return
     try:
-        readline.read_history_file(HISTORY_FILE)  # type: ignore
-    except Exception:
+        # Refuse symlinks and restrict existing history before reading it.
+        if not hasattr(os, "O_NOFOLLOW"):
+            return
+        fd = os.open(HISTORY_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o600)
+            readline.read_history_file(f"/dev/fd/{fd}")  # type: ignore
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
         pass
     atexit.register(save_history)
 
@@ -434,10 +459,22 @@ def setup_readline() -> None:
 def save_history() -> None:
     if readline is None:
         return
+    temporary = None
     try:
-        readline.write_history_file(HISTORY_FILE)  # type: ignore
-    except Exception:
+        fd, temporary = tempfile.mkstemp(prefix=".llc_history-", dir=os.path.dirname(os.path.abspath(HISTORY_FILE)))
+        os.close(fd)
+        readline.write_history_file(temporary)  # type: ignore
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, HISTORY_FILE)
+        temporary = None
+    except (OSError, ValueError):
         pass
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def chat_request(
@@ -462,27 +499,36 @@ def completions_request(
     return requests.post(endpoint, headers=headers, json=payload, timeout=TIMEOUT_SECONDS, stream=stream)
 
 
+def _response_choice(obj: Any) -> Dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise ValueError("Invalid response: expected an object")
+    if obj.get("error"):
+        raise ValueError(f"Provider error: {obj['error']}")
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Invalid response: expected a nonempty choices list")
+    return choices[0]
+
+
 def _nonstream_chat_text(obj: Dict[str, Any]) -> str:
-    try:
-        choice = (obj.get("choices") or [None])[0]
-        if not choice:
-            return ""
-        msg = choice.get("message") or {}
-        content = msg.get("content")
+    message = _response_choice(obj).get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Invalid chat response: expected a message")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(
+        isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) for part in content
+    ):
         return _text_from_content_parts(content)
-    except Exception:
-        return ""
+    raise ValueError("Invalid chat response: expected text content")
 
 
 def _nonstream_completions_text(obj: Dict[str, Any]) -> str:
-    try:
-        choice = (obj.get("choices") or [None])[0]
-        if not choice:
-            return ""
-        text = choice.get("text")
-        return text or ""
-    except Exception:
-        return ""
+    text = _response_choice(obj).get("text")
+    if not isinstance(text, str):
+        raise ValueError("Invalid completions response: expected text")
+    return text
 
 
 def _make_user_content(user_text: str, image_data_urls: List[str], include_images: bool) -> List[Dict[str, Any]]:
@@ -517,11 +563,18 @@ def _run_chat_exchange(
         raise RuntimeError(f"Request error: {e}") from e
 
     if resp.status_code >= 400:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+        try:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+        finally:
+            if stream:
+                resp.close()
 
     if stream:
-        tokens = chat_stream_text(stream_sse_lines(resp))
-        return print_stream(tokens, interactive=interactive, console=console)
+        try:
+            tokens = chat_stream_text(stream_sse_lines(resp))
+            return print_stream(tokens, interactive=interactive, console=console)
+        finally:
+            resp.close()
 
     try:
         data = resp.json()
@@ -647,19 +700,33 @@ def completions_cmd(
             raise typer.Exit(code=1)
 
         if resp.status_code >= 400:
-            sys.stderr.write(f"HTTP {resp.status_code}: {resp.text}\n")
+            try:
+                sys.stderr.write(f"HTTP {resp.status_code}: {resp.text}\n")
+            finally:
+                if stream:
+                    resp.close()
             raise typer.Exit(code=1)
 
         if stream:
-            tokens = (extract_text_from_completions_chunk(obj) for obj in stream_sse_lines(resp))
-            print_stream(tokens, interactive=False)
+            try:
+                tokens = (extract_text_from_completions_chunk(obj) for obj in stream_sse_lines(resp))
+                print_stream(tokens, interactive=False)
+            except (RuntimeError, ValueError) as e:
+                sys.stderr.write(f"{e}\n")
+                raise typer.Exit(code=1)
+            finally:
+                resp.close()
         else:
             try:
                 data = resp.json()
             except Exception as e:
                 sys.stderr.write(f"Invalid JSON response: {e}\n")
                 raise typer.Exit(code=1)
-            text = _nonstream_completions_text(data)
+            try:
+                text = _nonstream_completions_text(data)
+            except ValueError as e:
+                sys.stderr.write(f"{e}\n")
+                raise typer.Exit(code=1)
             sys.stdout.write(text)
             sys.stdout.flush()
         raise typer.Exit(code=0)
@@ -680,19 +747,32 @@ def completions_cmd(
                 console.print(f"[red]Request error: {e}[/red]")
                 continue
             if resp.status_code >= 400:
-                console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
+                try:
+                    console.print(f"[red]HTTP {resp.status_code}: {resp.text}[/red]")
+                finally:
+                    if stream:
+                        resp.close()
                 continue
             if stream:
-                tokens = (extract_text_from_completions_chunk(obj) for obj in stream_sse_lines(resp))
-                print_stream(tokens, interactive=True, console=console)
+                try:
+                    tokens = (extract_text_from_completions_chunk(obj) for obj in stream_sse_lines(resp))
+                    print_stream(tokens, interactive=True, console=console)
+                except (RuntimeError, ValueError) as e:
+                    console.print(f"[red]{e}[/red]")
+                finally:
+                    resp.close()
             else:
                 try:
                     data = resp.json()
                 except Exception as e:
                     console.print(f"[red]Invalid JSON response: {e}[/red]")
                     continue
-                text = _nonstream_completions_text(data)
-                console.print(text, style="green")
+                try:
+                    text = _nonstream_completions_text(data)
+                except ValueError as e:
+                    console.print(str(e), style="red", markup=False)
+                    continue
+                console.print(text, style="green", markup=False)
 
 
 @APP.command("chat")
@@ -769,14 +849,8 @@ def chat_cmd(
                 try:
                     text = f.read_text(encoding="utf-8")
                 except Exception as e:
-                    # On piped single-shot mode we exit; otherwise show error and skip
-                    if is_piped_input() and not continue_:
-                        sys.stderr.write(f"System file error for {f}: {e}\n")
-                        raise typer.Exit(code=1)
-                    else:
-                        console = Console()
-                        console.print(f"[red]System file error for {f}: {e}[/red]")
-                        continue
+                    sys.stderr.write(f"System file error for {f}: {e}\n")
+                    raise typer.Exit(code=1)
                 msgs.append({"role": "system", "content": text})
         # Then add inline --system arguments
         if system:
@@ -803,10 +877,13 @@ def chat_cmd(
 
     # Interactive loop (either pure interactive or piped + --continue)
     console = Console()
-    setup_readline()
     messages = make_messages_base()
     first_turn = True
     interactive_tty = _open_interactive_input() if piped and continue_ else None
+    if piped and continue_ and interactive_tty is None:
+        sys.stderr.write("No controlling terminal is available; cannot continue chat. Remove --continue or run from an interactive terminal.\n")
+        raise typer.Exit(code=1)
+    setup_readline()
 
     # If piped + --continue: process initial large document as first user turn
     if piped and continue_:
@@ -816,19 +893,14 @@ def chat_cmd(
         try:
             assistant_text = _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=True, console=console)
         except (RuntimeError, ValueError) as e:
-            console.print(f"[red]{e}[/red]")
+            sys.stderr.write(f"{e}\n")
             _rollback_last_user_message(messages)
+            if interactive_tty is not None:
+                interactive_tty.close()
+            raise typer.Exit(code=1)
         else:
             messages.append({"role": "assistant", "content": assistant_text})
             first_turn = False
-
-    # If we expected to continue interactively but have no TTY, inform user & exit.
-    if piped and continue_ and interactive_tty is None and not sys.stdin.isatty():
-        console.print(
-            "[red]No controlling terminal is available after consuming piped input; "
-            "cannot continue chat. Remove --continue or run from an interactive terminal.[/red]"
-        )
-        return
 
     try:
         while True:

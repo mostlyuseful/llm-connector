@@ -78,7 +78,14 @@ Key flags
   sent as separate system messages.
 - `--image`: provide one or more image files added to the first user turn.
 
-Exit the interactive loop with `/exit` or Ctrl-D.
+Exit the interactive loop with `/exit` or Ctrl-D. Piped `--continue` requires a
+controlling terminal; without one it exits with an error before sending input.
+
+Interactive readline history is saved in `~/.llc_history` and may contain
+sensitive prompts. The CLI restricts the file to the current user (mode 0600)
+and replaces it on save. Delete the file when no longer needed; filesystem
+backups and other copies are not removed. History is unavailable if readline
+or the history file cannot be used.
 
 Environment variables
 ---------------------
