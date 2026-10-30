@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 
 from llm_connector.llc import (
@@ -86,6 +88,24 @@ class ModelHelpersTest(unittest.TestCase):
         visible, start = visible_model_window(models, "anthropic", index=0, max_items=10)
         self.assertEqual(visible, [])
         self.assertEqual(start, 0)
+
+    def test_chat_stream_displays_reasoning_but_returns_only_answer(self):
+        from llm_connector.llc import chat_stream_text, print_stream
+
+        chunks = iter(
+            [
+                {"choices": [{"delta": {"reasoning_content": "Think "}}]},
+                {"choices": [{"delta": {"reasoning": "first"}}]},
+                {"choices": [{"delta": {"content": "Answer"}}]},
+                {"choices": []},
+            ]
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = print_stream(chat_stream_text(chunks), interactive=False)
+        self.assertEqual(result, "Answer")
+        self.assertEqual(stdout.getvalue(), "Answer")
+        self.assertEqual(stderr.getvalue(), "[Reasoning] Think first\n")
 
     def test_chat_request_includes_model_in_payload(self):
         import llm_connector.llc as llc

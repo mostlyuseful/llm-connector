@@ -72,7 +72,7 @@ Key flags
 
 - `--continue` / `-C`: when stdin is piped, treat that text as the first user
   message, send it, print the reply, then continue in the interactive REPL.
-- `--stream`: enable server-sent events incremental streaming output.
+- `--stream`: enable server-sent events incremental streaming output. Chat reasoning exposed by the provider as `reasoning_content` or `reasoning` is displayed on stderr; the answer remains on stdout. Providers that do not expose reasoning cannot show it.
 - `--system`: provide one or more system messages.
 - `--system-file` / `-S`: provide one or more files whose entire contents are
   sent as separate system messages.

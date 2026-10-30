@@ -359,6 +359,33 @@ def extract_text_from_chat_chunk(obj: Dict[str, Any]) -> str:
     return ""
 
 
+def chat_stream_text(chunks: Iterator[Dict[str, Any]]) -> Iterator[str]:
+    """Display exposed reasoning on stderr while yielding only answer text."""
+    reasoning_open = False
+    try:
+        for obj in chunks:
+            choices = obj.get("choices") or []
+            delta = choices[0].get("delta") or {} if choices else {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                if not reasoning_open:
+                    sys.stderr.write("[Reasoning] ")
+                    reasoning_open = True
+                sys.stderr.write(reasoning)
+                sys.stderr.flush()
+            text = extract_text_from_chat_chunk(obj)
+            if text:
+                if reasoning_open:
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                    reasoning_open = False
+                yield text
+    finally:
+        if reasoning_open:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+
 def extract_text_from_completions_chunk(obj: Dict[str, Any]) -> str:
     """Extract textual delta from completions SSE chunk."""
     try:
@@ -493,7 +520,7 @@ def _run_chat_exchange(
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
 
     if stream:
-        tokens = (extract_text_from_chat_chunk(obj) for obj in stream_sse_lines(resp))
+        tokens = chat_stream_text(stream_sse_lines(resp))
         return print_stream(tokens, interactive=interactive, console=console)
 
     try:
