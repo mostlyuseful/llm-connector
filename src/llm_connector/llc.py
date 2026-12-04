@@ -20,7 +20,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Annotated, Any, Dict, Iterator, List, Optional
 
 import requests
 import typer
@@ -374,8 +374,15 @@ def extract_text_from_chat_chunk(obj: Dict[str, Any]) -> str:
     return ""
 
 
-def chat_stream_text(chunks: Iterator[Dict[str, Any]]) -> Iterator[str]:
-    """Display exposed reasoning on stderr while yielding only answer text."""
+def chat_stream_text(chunks: Iterator[Dict[str, Any]], *, show_reasoning: bool = False) -> Iterator[str]:
+    """Yield only answer text, optionally displaying exposed reasoning on stderr."""
+    if not show_reasoning:
+        for obj in chunks:
+            text = extract_text_from_chat_chunk(obj)
+            if text:
+                yield text
+        return
+
     reasoning_open = False
     try:
         for obj in chunks:
@@ -438,8 +445,11 @@ def print_stream(tokens_iter: Iterator[str], interactive: bool, console: Optiona
     return "".join(acc)
 
 
-def setup_readline() -> None:
+def setup_readline(*, history: bool = True) -> None:
     if readline is None:
+        return
+    readline.set_auto_history(history)
+    if not history:
         return
     try:
         # Refuse symlinks and restrict existing history before reading it.
@@ -555,6 +565,8 @@ def _run_chat_exchange(
     stream: bool,
     interactive: bool,
     console: Optional[Console] = None,
+    *,
+    show_reasoning: bool = False,
 ) -> str:
     try:
         resp = chat_request(endpoint, headers, model, messages, stream)
@@ -571,7 +583,7 @@ def _run_chat_exchange(
 
     if stream:
         try:
-            tokens = chat_stream_text(stream_sse_lines(resp))
+            tokens = chat_stream_text(stream_sse_lines(resp), show_reasoning=show_reasoning)
             return print_stream(tokens, interactive=interactive, console=console)
         finally:
             resp.close()
@@ -685,6 +697,7 @@ def completions_cmd(
     ),
     model: str = typer.Option("gpt-4o-mini", "--model", "-m", help="Model name"),
     stream: bool = typer.Option(False, "--stream/--no-stream", help="Stream output incrementally"),
+    readline_history: Annotated[bool, typer.Option(help="Enable interactive prompt history")] = False,
 ) -> None:
     base_v1 = ensure_base_v1(url)
     endpoint = f"{base_v1}/completions"
@@ -732,7 +745,7 @@ def completions_cmd(
         raise typer.Exit(code=0)
     else:
         console = Console()
-        setup_readline()
+        setup_readline(history=readline_history)
         while True:
             try:
                 user_text = console.input("[cyan]You:[/cyan] ")
@@ -822,6 +835,8 @@ def chat_cmd(
         "-C",
         help="After reading piped stdin as first user message, continue in interactive chat loop",
     ),
+    show_reasoning: Annotated[bool, typer.Option("--show-reasoning", help="Show provider reasoning on stderr during streaming")] = False,
+    readline_history: Annotated[bool, typer.Option(help="Enable interactive prompt history")] = False,
 ) -> None:
     base_v1 = ensure_base_v1(url)
     endpoint = f"{base_v1}/chat/completions"
@@ -869,7 +884,7 @@ def chat_cmd(
         user_content = _make_user_content(user_text, image_data_urls, include_images=True)
         messages.append({"role": "user", "content": user_content})
         try:
-            _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=False)
+            _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=False, show_reasoning=show_reasoning)
         except (RuntimeError, ValueError) as e:
             sys.stderr.write(f"{e}\n")
             raise typer.Exit(code=1)
@@ -883,7 +898,7 @@ def chat_cmd(
     if piped and continue_ and interactive_tty is None:
         sys.stderr.write("No controlling terminal is available; cannot continue chat. Remove --continue or run from an interactive terminal.\n")
         raise typer.Exit(code=1)
-    setup_readline()
+    setup_readline(history=readline_history)
 
     # If piped + --continue: process initial large document as first user turn
     if piped and continue_:
@@ -891,7 +906,9 @@ def chat_cmd(
         user_content = _make_user_content(user_text, image_data_urls, include_images=True)
         messages.append({"role": "user", "content": user_content})
         try:
-            assistant_text = _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=True, console=console)
+            assistant_text = _run_chat_exchange(
+                endpoint, headers, model, messages, stream, interactive=True, console=console, show_reasoning=show_reasoning
+            )
         except (RuntimeError, ValueError) as e:
             sys.stderr.write(f"{e}\n")
             _rollback_last_user_message(messages)
@@ -916,7 +933,9 @@ def chat_cmd(
             user_content = _make_user_content(user_text, image_data_urls, include_images=first_turn)
             messages.append({"role": "user", "content": user_content})
             try:
-                assistant_text = _run_chat_exchange(endpoint, headers, model, messages, stream, interactive=True, console=console)
+                assistant_text = _run_chat_exchange(
+                    endpoint, headers, model, messages, stream, interactive=True, console=console, show_reasoning=show_reasoning
+                )
             except (RuntimeError, ValueError) as e:
                 console.print(f"[red]{e}[/red]")
                 _rollback_last_user_message(messages)

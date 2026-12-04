@@ -70,6 +70,33 @@ class CliSafetyTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o600)
                 fake.read_history_file.assert_called_once()
 
+    def test_cli_prompt_history_is_opt_in(self):
+        for command in ("chat", "completions"):
+            for flags, enabled in (([], False), (["--readline-history"], True), (["--no-readline-history"], False)):
+                with self.subTest(command=command, flags=flags), tempfile.TemporaryDirectory() as directory:
+                    history = Path(directory) / "history"
+                    history.write_text("existing prompt")
+                    os.chmod(history, 0o644)
+                    fake = Mock()
+                    with (
+                        patch.object(llc, "is_piped_input", return_value=False),
+                        patch.object(llc, "HISTORY_FILE", str(history)),
+                        patch.object(llc, "readline", fake),
+                        patch.object(llc.atexit, "register") as register,
+                    ):
+                        result = CliRunner().invoke(llc.APP, [command, *flags], input="/exit\n")
+
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    fake.set_auto_history.assert_called_once_with(enabled)
+                    self.assertEqual(history.read_text(), "existing prompt")
+                    if not enabled:
+                        fake.read_history_file.assert_not_called()
+                        register.assert_not_called()
+                        self.assertEqual(stat.S_IMODE(history.stat().st_mode), 0o644)
+                    else:
+                        fake.read_history_file.assert_called_once()
+                        register.assert_called_once_with(llc.save_history)
+
     def test_models_invalid_top_level(self):
         for payload in (None, [], "oops", 1):
             response = Mock(status_code=200)

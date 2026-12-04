@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import requests
 import typer
+from typer.testing import CliRunner
 
 from llm_connector import llc
 
@@ -47,6 +48,29 @@ class StreamingTests(unittest.TestCase):
         chunks = iter([{}, {"choices": {}}, {"choices": [None]}, {"choices": [{"delta": []}]}, {"choices": [{"delta": {"content": "ok"}}]}])
         self.assertEqual(list(llc.chat_stream_text(chunks)), ["ok"])
 
+    def test_chat_cli_reasoning_is_opt_in(self):
+        for show_reasoning in (False, True):
+            with self.subTest(show_reasoning=show_reasoning):
+                response = Response(
+                    [
+                        'data: {"choices":[{"delta":{"reasoning_content":"private reasoning","content":"answer"}}]}',
+                        "",
+                        "data: [DONE]",
+                        "",
+                    ]
+                )
+                args = ["chat", "--stream", "-m", "test"]
+                if show_reasoning:
+                    args.append("--show-reasoning")
+                with (
+                    patch.object(llc, "is_piped_input", return_value=True),
+                    patch.object(llc, "chat_request", return_value=response),
+                ):
+                    result = CliRunner().invoke(llc.APP, args, input="hello")
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(result.stdout, "answer")
+                self.assertEqual(result.stderr, "[Reasoning] private reasoning\n" if show_reasoning else "")
+
     def test_chat_closes_response(self):
         for error in (None, requests.ConnectionError("disconnected")):
             with self.subTest(error=error):
@@ -88,7 +112,7 @@ class StreamingTests(unittest.TestCase):
 
         with (
             patch.object(llc, "Console", Console),
-            patch.object(llc, "setup_readline", lambda: None),
+            patch.object(llc, "setup_readline"),
             patch.object(llc, "is_piped_input", lambda: False),
             patch.object(llc, "completions_request", lambda *args: response),
         ):

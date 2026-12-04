@@ -72,7 +72,13 @@ Key flags
 
 - `--continue` / `-C`: when stdin is piped, treat that text as the first user
   message, send it, print the reply, then continue in the interactive REPL.
-- `--stream`: enable server-sent events incremental streaming output. Chat reasoning exposed by the provider as `reasoning_content` or `reasoning` is displayed on stderr; the answer remains on stdout. Providers that do not expose reasoning cannot show it.
+- `--stream`: enable server-sent events incremental streaming output.
+- `--show-reasoning` (chat only): with `--stream`, show provider reasoning
+  (`reasoning_content` or `reasoning`) on stderr when available. It is hidden
+  by default; the answer remains on stdout.
+- `--readline-history` / `--no-readline-history` (chat and completions):
+  enable or disable interactive prompt history. It is off by default; when off,
+  an existing history file is neither read nor changed.
 - `--system`: provide one or more system messages.
 - `--system-file` / `-S`: provide one or more files whose entire contents are
   sent as separate system messages.
@@ -81,7 +87,7 @@ Key flags
 Exit the interactive loop with `/exit` or Ctrl-D. Piped `--continue` requires a
 controlling terminal; without one it exits with an error before sending input.
 
-Interactive readline history is saved in `~/.llc_history` and may contain
+When enabled, interactive readline history is saved in `~/.llc_history` and may contain
 sensitive prompts. The CLI restricts the file to the current user (mode 0600)
 and replaces it on save. Delete the file when no longer needed; filesystem
 backups and other copies are not removed. History is unavailable if readline

@@ -102,7 +102,7 @@ class ModelHelpersTest(unittest.TestCase):
         )
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            result = print_stream(chat_stream_text(chunks), interactive=False)
+            result = print_stream(chat_stream_text(chunks, show_reasoning=True), interactive=False)
         self.assertEqual(result, "Answer")
         self.assertEqual(stdout.getvalue(), "Answer")
         self.assertEqual(stderr.getvalue(), "[Reasoning] Think first\n")
